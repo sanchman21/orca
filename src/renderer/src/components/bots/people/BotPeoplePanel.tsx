@@ -201,7 +201,9 @@ function BotPeople({ bot }: { bot: Bot }): React.JSX.Element {
               <ContextMenuSeparator />
               <ContextMenuItem
                 variant="destructive"
-                onSelect={() => void removeAccess({ shareId: person.shareId, name: person.name })}
+                onSelect={() =>
+                  void removeAccess.confirmAndRemove({ shareId: person.shareId, name: person.name })
+                }
               >
                 <Trash2 />
                 {t('bots.people.removeAccess', 'Remove access…')}
