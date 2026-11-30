@@ -75,8 +75,12 @@ export class UtilityWorkerHost {
     let host: Host
     try {
       host = this.liveHost()
-    } catch {
+    } catch (error) {
       this.backOff()
+      console.warn(
+        `[${this.serviceName}] utility host failed to start; falling back in-process.`,
+        error
+      )
       return this.spawnInProcess(spawn)
     }
     const id = ++this.nextId
@@ -229,6 +233,9 @@ export class UtilityWorkerHost {
       worker.fail(error, 1)
     } else {
       this.neverHost.add(worker.spawn.filename)
+      console.warn(
+        `[${this.serviceName}] worker "${worker.spawn.name}" failed to start in utility host; falling back in-process.`
+      )
       recordDurableCrashBreadcrumb('utility_worker_host_unavailable', {
         serviceName: this.serviceName,
         reason: 'worker-start-failed',
@@ -290,6 +297,9 @@ export class UtilityWorkerHost {
       return
     }
     this.backOff()
+    console.warn(
+      `[${this.serviceName}] utility host unavailable (${reason}); falling back in-process (retry in ${this.retryMs} ms).`
+    )
     recordDurableCrashBreadcrumb('utility_worker_host_unavailable', {
       serviceName: this.serviceName,
       reason,

@@ -67,9 +67,12 @@ async function gitExecFileAsyncUnlocked(
       const env = environmentReady ? await environmentReady : options.env
       const effectiveOptions = env === options.env ? options : { ...options, env }
       resolved = resolveGitCommand(args, effectiveOptions, false, true)
-      const policy =
+      const useNetworkSshPolicy =
         effectiveOptions.useConfiguredSshCommandForNetwork || classifyGitCommand(args) === 'network'
-          ? await buildNetworkSshPolicyEnv(effectiveOptions, args)
+      const policy = useNetworkSshPolicy
+        ? await buildNetworkSshPolicyEnv(effectiveOptions, args)
+        : effectiveOptions.env === undefined
+          ? { env: undefined, envPreset: 'non-interactive-git' as const, mode: 'default' as const }
           : { env: nonInteractiveGitEnv(effectiveOptions.env), mode: 'default' as const }
       const grant = options.admissionExempt
         ? { queueWaitMs: 0, release: () => {} }
@@ -107,6 +110,7 @@ async function gitExecFileAsyncUnlocked(
           timeout: timeoutMs,
           stdin: options.stdin,
           env: policy.env,
+          ...('envPreset' in policy && policy.envPreset ? { envPreset: policy.envPreset } : {}),
           signal: options.signal,
           terminationBarrier: options.terminationBarrier,
           admissionTier: options.admissionTier,
@@ -292,7 +296,9 @@ async function gitExecFileAsyncBufferInSpan(
         stdin: options.stdin,
         maxBuffer: options.maxBuffer,
         timeout: timeoutMs,
-        env: untranslatedGitOutputEnv(options.env),
+        ...(options.env === undefined
+          ? { envPreset: 'untranslated-git' as const }
+          : { env: untranslatedGitOutputEnv(options.env) }),
         admissionTier: options.admissionTier,
         onChildTerminated: reportTerminated,
         // A buffered read holds only admission, so a lost worker ends it.

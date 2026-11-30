@@ -1,14 +1,23 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
+import { createOutputSink } from '@orca/process-host/bounded-output-sink'
 import {
   nativeExecutableResolver,
   type NativeExecutableSelection
 } from '@orca/process-host/native-executable-resolution'
 import { createPosixGroupTermination } from '@orca/process-host/posix-group-termination'
+import { forceTerminateProcessTree } from '@orca/process-host/process-tree-termination'
 import { spawnProcess } from '@orca/process-host'
+import { endSubprocessStdin } from '../../shared/process-streams/subprocess-stdin-write'
+import {
+  nonInteractiveGitEnv,
+  untranslatedGitOutputEnv
+} from '../git/command-runner/git-environment/git-process-env'
 import type {
+  WorkerChildEnvPreset,
   WorkerThreadChildErrorPayload,
   WorkerThreadChildEvent,
-  WorkerThreadChildRequest
+  WorkerThreadChildRequest,
+  WorkerThreadExecResult
 } from './worker-thread-child-process-protocol'
 import { spawnWorkerThreadProviderOwner } from './worker-thread-provider-owner-server'
 
@@ -34,7 +43,49 @@ function toErrorPayload(error: unknown): WorkerThreadChildErrorPayload {
   }
 }
 
+function buildEnvPreset(
+  preset: WorkerChildEnvPreset,
+  baseEnv: NodeJS.ProcessEnv
+): NodeJS.ProcessEnv {
+  switch (preset) {
+    case 'non-interactive-git':
+      return nonInteractiveGitEnv(baseEnv)
+    case 'untranslated-git':
+      return untranslatedGitOutputEnv(baseEnv)
+    case 'non-interactive-gh':
+      return {
+        ...baseEnv,
+        GH_PROMPT_DISABLED: baseEnv.GH_PROMPT_DISABLED ?? '1',
+        GH_TELEMETRY: baseEnv.GH_TELEMETRY ?? 'false'
+      }
+  }
+}
+
+function emptyExecOutput(encoding: 'buffer' | BufferEncoding): string | Uint8Array {
+  return encoding === 'buffer' ? new Uint8Array(0) : ''
+}
+
+function normalizeExecEncoding(encoding: 'buffer' | BufferEncoding): 'buffer' | BufferEncoding {
+  return encoding.toLowerCase() === 'utf-8' ? 'utf8' : encoding
+}
+
 export function serveWorkerThreadChildProcesses(port: WorkerThreadChildPort): void {
+  let baseEnv: NodeJS.ProcessEnv = { ...process.env }
+  let cachedPresets: Partial<Record<WorkerChildEnvPreset, NodeJS.ProcessEnv>> = {}
+
+  const resolveEnv = (spec: {
+    env?: Record<string, string | undefined>
+    envPreset?: WorkerChildEnvPreset
+  }): Record<string, string | undefined> => {
+    if (spec.env !== undefined) {
+      return spec.env
+    }
+    if (spec.envPreset) {
+      return (cachedPresets[spec.envPreset] ??= buildEnvPreset(spec.envPreset, baseEnv))
+    }
+    return baseEnv
+  }
+
   const children = new Map<
     number,
     {
@@ -49,13 +100,205 @@ export function serveWorkerThreadChildProcesses(port: WorkerThreadChildPort): vo
     }
   >()
 
+  const execs = new Map<number, { cancel: () => void }>()
+
+  const postExecResult = (id: number, result: WorkerThreadExecResult): void => {
+    const transfer: ArrayBuffer[] = []
+    if (result.stdout instanceof Uint8Array && result.stdout.byteLength > 0) {
+      transfer.push(result.stdout.buffer)
+    }
+    if (result.stderr instanceof Uint8Array && result.stderr.byteLength > 0) {
+      transfer.push(result.stderr.buffer)
+    }
+    if (transfer.length > 0) {
+      port.postMessage({ type: 'exec-result', id, result }, transfer)
+    } else {
+      port.postMessage({ type: 'exec-result', id, result })
+    }
+  }
+
+  const execChild = (
+    { id, spec }: Extract<WorkerThreadChildRequest, { type: 'exec' }>,
+    env: Record<string, string | undefined>,
+    selection: NativeExecutableSelection | undefined
+  ): void => {
+    const encoding = normalizeExecEncoding(spec.encoding)
+    const ownedPosixGroup =
+      process.platform !== 'win32' &&
+      (spec.ownedPosixGroup === true || spec.terminationBarrier === true)
+    let child: ChildProcessWithoutNullStreams
+    try {
+      child = spawnProcess(
+        {
+          program: spec.program,
+          args: spec.args,
+          cwd: spec.cwd,
+          env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          ...(ownedPosixGroup ? { terminationBarrier: true as const } : {})
+        },
+        selection
+      )
+    } catch (error) {
+      postExecResult(id, {
+        stdout: emptyExecOutput(encoding),
+        stderr: emptyExecOutput(encoding),
+        code: null,
+        signal: null,
+        timedOut: false,
+        outputTruncated: false,
+        error: toErrorPayload(error)
+      })
+      return
+    }
+
+    const stdoutSink = createOutputSink(spec.maxBuffer)
+    const stderrSink = createOutputSink(spec.maxBuffer)
+    let settled = false
+    let stopping = false
+    let groupTerminated = false
+    let retainedSent = false
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null
+
+    const clearDeadline = (): void => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer)
+        timeoutTimer = null
+      }
+    }
+
+    const encode = (bytes: Buffer): string | Uint8Array =>
+      encoding === 'buffer' ? new Uint8Array(bytes) : bytes.toString(encoding)
+
+    const settle = (fields: {
+      code: number | null
+      signal: NodeJS.Signals | null
+      timedOut: boolean
+      outputTruncated: boolean
+      aborted?: boolean
+      error?: WorkerThreadChildErrorPayload
+      retainedGroup?: boolean
+    }): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      clearDeadline()
+      postExecResult(id, {
+        stdout: encode(stdoutSink.buffer()),
+        stderr: encode(stderrSink.buffer()),
+        ...fields
+      })
+    }
+
+    const finishRetainedGroup = (): void => {
+      if (groupTerminated) {
+        return
+      }
+      groupTerminated = true
+      if (retainedSent) {
+        execs.delete(id)
+        port.postMessage({ type: 'exec-terminated', id })
+      }
+    }
+
+    const group = ownedPosixGroup
+      ? createPosixGroupTermination(child, finishRetainedGroup)
+      : undefined
+
+    const stopExec = (reason: 'timeout' | 'abort' | 'overflow'): void => {
+      if (settled || stopping) {
+        return
+      }
+      stopping = true
+      clearDeadline()
+      if (group) {
+        retainedSent = !groupTerminated
+        if (!retainedSent) {
+          execs.delete(id)
+        }
+        void group.stop().finally(finishRetainedGroup)
+        settle({
+          code: child.exitCode,
+          signal: child.signalCode,
+          timedOut: reason === 'timeout',
+          outputTruncated: reason === 'overflow',
+          ...(reason === 'abort' ? { aborted: true } : {}),
+          ...(retainedSent ? { retainedGroup: true } : {})
+        })
+        return
+      }
+      void forceTerminateProcessTree(child)
+        .catch(() => false)
+        .finally(() => {
+          execs.delete(id)
+          settle({
+            code: child.exitCode,
+            signal: child.signalCode,
+            timedOut: reason === 'timeout',
+            outputTruncated: reason === 'overflow',
+            ...(reason === 'abort' ? { aborted: true } : {})
+          })
+        })
+    }
+
+    execs.set(id, { cancel: () => stopExec('abort') })
+
+    if (spec.timeoutMs && spec.timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => stopExec('timeout'), spec.timeoutMs)
+    }
+
+    const collect = (sink: typeof stdoutSink, chunk: Buffer): void => {
+      if (settled || stopping) {
+        return
+      }
+      sink.write(chunk)
+      if (sink.truncated()) {
+        stopExec('overflow')
+      }
+    }
+    child.stdout?.on('data', (chunk: Buffer) => collect(stdoutSink, chunk))
+    child.stderr?.on('data', (chunk: Buffer) => collect(stderrSink, chunk))
+    child.stdout?.on('error', () => {})
+    child.stderr?.on('error', () => {})
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      if (settled || error.syscall === 'write') {
+        return
+      }
+      execs.delete(id)
+      settle({
+        code: child.exitCode,
+        signal: child.signalCode,
+        timedOut: false,
+        outputTruncated: false,
+        error: toErrorPayload(error)
+      })
+    })
+    child.once('close', (code, signal) => {
+      clearDeadline()
+      if (stopping) {
+        group?.close()
+        return
+      }
+      execs.delete(id)
+      settle({
+        code,
+        signal,
+        timedOut: false,
+        outputTruncated: false
+      })
+    })
+    endSubprocessStdin(child.stdin, spec.stdin ?? '')
+  }
+
   const spawnChild = (
     { id, spec }: Extract<WorkerThreadChildRequest, { type: 'spawn' }>,
+    env: Record<string, string | undefined>,
     selection: NativeExecutableSelection | undefined
   ): void => {
     let child: ChildProcessWithoutNullStreams
     try {
-      child = spawnProcess({ ...spec, stdio: ['pipe', 'pipe', 'pipe'] }, selection)
+      child = spawnProcess({ ...spec, env, stdio: ['pipe', 'pipe', 'pipe'] }, selection)
     } catch (error) {
       port.postMessage({ type: 'spawn-error', id, error: toErrorPayload(error) })
       return
@@ -126,7 +369,8 @@ export function serveWorkerThreadChildProcesses(port: WorkerThreadChildPort): vo
 
   // Each launch waits a turn so cancels queued behind a slow CreateProcess can withdraw it first.
   type QueuedLaunch = {
-    request: Extract<WorkerThreadChildRequest, { type: 'spawn' }>
+    request: Extract<WorkerThreadChildRequest, { type: 'spawn' | 'exec' }>
+    env: Record<string, string | undefined>
     early: WorkerThreadChildRequest[]
     selection?: NativeExecutableSelection
   }
@@ -144,9 +388,13 @@ export function serveWorkerThreadChildProcesses(port: WorkerThreadChildPort): vo
       return
     }
     queued.delete(entry.request.id)
-    spawnChild(entry.request, entry.selection)
-    for (const request of entry.early) {
-      handle(request)
+    if (entry.request.type === 'exec') {
+      execChild(entry.request, entry.env, entry.selection)
+    } else {
+      spawnChild(entry.request, entry.env, entry.selection)
+      for (const request of entry.early) {
+        handle(request)
+      }
     }
     setImmediate(launchNext)
   }
@@ -158,38 +406,70 @@ export function serveWorkerThreadChildProcesses(port: WorkerThreadChildPort): vo
     }
   }
 
+  const enqueueLaunch = (
+    request: Extract<WorkerThreadChildRequest, { type: 'spawn' | 'exec' }>
+  ): void => {
+    const env = resolveEnv(request.spec)
+    const entry: QueuedLaunch = { request, env, early: [] }
+    queued.set(request.id, entry)
+    if (process.platform !== 'darwin') {
+      makeStartable(entry)
+      return
+    }
+    // macOS resolves PATH itself; each launch looks up async so a slow PATH directory blocks no other child.
+    void nativeExecutableResolver
+      .resolveAsync(request.spec.program, env)
+      .then(
+        (selection) => {
+          entry.selection = selection
+        },
+        () => {}
+      )
+      .then(() => {
+        if (queued.get(request.id) === entry) {
+          makeStartable(entry)
+        }
+      })
+  }
+
   const handle = (request: WorkerThreadChildRequest): void => {
+    if (request.type === 'sync-env') {
+      baseEnv = request.env
+      cachedPresets = {}
+      return
+    }
     if (request.type === 'spawn-provider-owner') {
       void spawnWorkerThreadProviderOwner(port, request.id, request.spec)
       return
     }
-    if (request.type === 'spawn') {
-      const entry: QueuedLaunch = { request, early: [] }
-      queued.set(request.id, entry)
-      if (process.platform !== 'darwin') {
-        makeStartable(entry)
+    if (request.type === 'spawn' || request.type === 'exec') {
+      enqueueLaunch(request)
+      return
+    }
+    if (request.type === 'cancel-exec') {
+      const waitingExec = queued.get(request.id)
+      if (waitingExec && waitingExec.request.type === 'exec') {
+        queued.delete(request.id)
+        const encoding = normalizeExecEncoding(waitingExec.request.spec.encoding)
+        postExecResult(request.id, {
+          stdout: emptyExecOutput(encoding),
+          stderr: emptyExecOutput(encoding),
+          code: null,
+          signal: 'SIGTERM',
+          timedOut: false,
+          outputTruncated: false,
+          aborted: true
+        })
         return
       }
-      // macOS resolves PATH itself; each launch looks up async so a slow PATH directory blocks no other child.
-      void nativeExecutableResolver
-        .resolveAsync(request.spec.program, request.spec.env)
-        .then(
-          (selection) => {
-            entry.selection = selection
-          },
-          () => {}
-        )
-        .then(() => {
-          if (queued.get(request.id) === entry) {
-            makeStartable(entry)
-          }
-        })
+      execs.get(request.id)?.cancel()
       return
     }
     const waiting = queued.get(request.id)
     // Any stop of a launch that has not started withdraws it; nothing is created only to be killed.
     if (
       waiting &&
+      waiting.request.type === 'spawn' &&
       (request.type === 'cancel-spawn' ||
         request.type === 'kill' ||
         request.type === 'stop-owned-group')

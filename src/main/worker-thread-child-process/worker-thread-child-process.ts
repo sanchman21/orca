@@ -1,8 +1,11 @@
-import type { Worker } from 'node:worker_threads'
 import { assertWslNotLatchedAbsent } from '@orca/process-host/wsl-not-installed-latch'
 import { spawnWorkerThread } from '../worker-threads/worker-thread-spawn'
 import { LazyWorkerThreadHost } from '../worker-threads/lazy-worker-thread-host'
-import type { WorkerThreadFactory } from '../worker-threads/worker-thread-transport'
+import type { WorkerThreadRole } from '../worker-threads/worker-thread-roles'
+import type {
+  WorkerRequestTransport,
+  WorkerThreadFactory
+} from '../worker-threads/worker-thread-transport'
 import {
   currentWorkerEntryLayout,
   resolveWorkerThreadEntryPath
@@ -11,6 +14,8 @@ import type {
   WorkerThreadChildEvent,
   WorkerThreadChildRequest,
   WorkerThreadChildSpec,
+  WorkerThreadExecResult,
+  WorkerThreadExecSpec,
   WorkerThreadProviderOwnerSpec
 } from './worker-thread-child-process-protocol'
 import {
@@ -20,6 +25,7 @@ import {
 } from './worker-thread-child-stdin'
 
 export { isWorkerChildStdinWriteError, WorkerThreadChildProcess }
+export type { WorkerChildEnvPreset } from './worker-thread-child-process-protocol'
 
 // #27362: Windows code-integrity hashing can block CreateProcessW for seconds on the calling loop. Spawn in a worker and fail closed if unavailable (#11161).
 
@@ -37,9 +43,34 @@ export function isAbandonedWorkerChildError(error: unknown): boolean {
     : false
 }
 
+export type WorkerExecHooks = {
+  signal?: AbortSignal
+  onChildTerminated?: () => void
+  onWorkerLost?: () => void
+  workerLossEndsLifetime?: boolean
+}
+
+type PendingExec = {
+  resolve: (result: WorkerThreadExecResult) => void
+  reject: (error: Error) => void
+  cleanup: () => void
+  onChildTerminated?: () => void
+  onWorkerLost?: () => void
+  workerLossEndsLifetime: boolean
+}
+
+function currentPathEnv(): string | undefined {
+  return process.platform === 'win32' ? (process.env.Path ?? process.env.PATH) : process.env.PATH
+}
+
 export class WorkerThreadChildProcessHost {
   private readonly host: LazyWorkerThreadHost<WorkerThreadChildEvent>
   private readonly children = new Map<number, WorkerThreadChildProcess>()
+  private readonly pendingExecs = new Map<number, PendingExec>()
+  private readonly retainedExecs = new Map<
+    number,
+    { onChildTerminated?: () => void; onWorkerLost?: () => void; workerLossEndsLifetime: boolean }
+  >()
   private readonly providerOwners = new Map<
     number,
     { resolve: (result: { pid: number }) => void; reject: (error: Error) => void }
@@ -53,6 +84,8 @@ export class WorkerThreadChildProcessHost {
   private failedToStart = false
   // Settles true on the current worker's 'ready', false if it exits first.
   private ready: { promise: Promise<boolean>; settle: (ready: boolean) => void } | null = null
+  private lastSyncedPath: string | undefined = undefined
+  private envSyncedForWorker = false
 
   constructor(factory: WorkerThreadFactory) {
     this.host = new LazyWorkerThreadHost<WorkerThreadChildEvent>({
@@ -71,6 +104,8 @@ export class WorkerThreadChildProcessHost {
         ),
       isIdle: () =>
         this.children.size === 0 &&
+        this.pendingExecs.size === 0 &&
+        this.retainedExecs.size === 0 &&
         this.providerOwners.size === 0 &&
         this.liveProviderOwners.size === 0,
       onUnavailable: (error) =>
@@ -104,6 +139,8 @@ export class WorkerThreadChildProcessHost {
       // A fresh worker (first use or after idle teardown) has not proven it starts yet.
       this.workerAnswered = false
       this.workerError = null
+      this.envSyncedForWorker = false
+      this.lastSyncedPath = currentPathEnv()
       this.ready?.settle(false)
       const ready = Promise.withResolvers<boolean>()
       this.ready = { promise: ready.promise, settle: ready.resolve }
@@ -111,11 +148,44 @@ export class WorkerThreadChildProcessHost {
     return this.host.ensure() !== null
   }
 
+  /** Push main's current process.env to a running host (e.g. after login-shell PATH hydration). */
+  syncEnv(): void {
+    const worker = this.host.current
+    if (!worker) {
+      return
+    }
+    this.lastSyncedPath = currentPathEnv()
+    this.envSyncedForWorker = true
+    try {
+      worker.postMessage({ type: 'sync-env', env: { ...process.env } })
+    } catch {
+      // Worker is exiting; the next worker will inherit or sync current env.
+    }
+  }
+
+  private syncEnvIfNeeded(): void {
+    const pathNow = currentPathEnv()
+    if (!this.envSyncedForWorker) {
+      // A hosted worker starts with the env at fork time; sync only if PATH changed or in tests.
+      this.envSyncedForWorker = true
+      if (pathNow !== this.lastSyncedPath || process.env.VITEST) {
+        this.syncEnv()
+      }
+      return
+    }
+    if (pathNow !== this.lastSyncedPath) {
+      this.syncEnv()
+    }
+  }
+
   spawn(spec: WorkerThreadChildSpec): WorkerThreadChildProcess {
     const id = this.nextId++
     const child = new WorkerThreadChildProcess(id, (request) => this.post(request))
     if (this.ensureWorker()) {
       this.host.clearIdleTimer()
+      if (spec.env === undefined) {
+        this.syncEnvIfNeeded()
+      }
       this.children.set(id, child)
       if (this.post({ type: 'spawn', id, spec })) {
         return child
@@ -131,6 +201,65 @@ export class WorkerThreadChildProcessHost {
       })
     )
     return child
+  }
+
+  exec(spec: WorkerThreadExecSpec, hooks: WorkerExecHooks = {}): Promise<WorkerThreadExecResult> {
+    const id = this.nextId++
+    if (!this.ensureWorker()) {
+      hooks.onChildTerminated?.()
+      return Promise.reject(
+        Object.assign(new Error('Child process worker is unavailable'), {
+          code: WORKER_CHILD_ABANDONED_CODE
+        })
+      )
+    }
+    this.host.clearIdleTimer()
+    if (spec.env === undefined) {
+      this.syncEnvIfNeeded()
+    }
+    return new Promise<WorkerThreadExecResult>((resolve, reject) => {
+      const worker = this.host.current
+      if (!worker) {
+        hooks.onChildTerminated?.()
+        reject(
+          Object.assign(new Error('Child process worker is unavailable'), {
+            code: WORKER_CHILD_ABANDONED_CODE
+          })
+        )
+        return
+      }
+      const onAbort = (): void => {
+        try {
+          this.host.current?.postMessage({ type: 'cancel-exec', id })
+        } catch {
+          // Worker is gone; abandonAll will settle this pending exec.
+        }
+      }
+      const cleanup = (): void => {
+        hooks.signal?.removeEventListener('abort', onAbort)
+      }
+      this.pendingExecs.set(id, {
+        resolve,
+        reject,
+        cleanup,
+        onChildTerminated: hooks.onChildTerminated,
+        onWorkerLost: hooks.onWorkerLost,
+        workerLossEndsLifetime: hooks.workerLossEndsLifetime === true || !hooks.onChildTerminated
+      })
+      hooks.signal?.addEventListener('abort', onAbort, { once: true })
+      try {
+        worker.postMessage({ type: 'exec', id, spec })
+        if (hooks.signal?.aborted) {
+          onAbort()
+        }
+      } catch (error) {
+        this.pendingExecs.delete(id)
+        cleanup()
+        hooks.onChildTerminated?.()
+        this.scheduleIdleIfEmpty()
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
+    })
   }
 
   spawnProviderOwner(spec: WorkerThreadProviderOwnerSpec): Promise<{ pid: number }> {
@@ -158,6 +287,8 @@ export class WorkerThreadChildProcessHost {
   private scheduleIdleIfEmpty(): void {
     if (
       this.children.size === 0 &&
+      this.pendingExecs.size === 0 &&
+      this.retainedExecs.size === 0 &&
       this.providerOwners.size === 0 &&
       this.liveProviderOwners.size === 0
     ) {
@@ -183,6 +314,32 @@ export class WorkerThreadChildProcessHost {
     if (event.type === 'ready') {
       this.ready?.settle(true)
       // Every launch that started this worker may have been cancelled while it loaded.
+      this.scheduleIdleIfEmpty()
+      return
+    }
+    if (event.type === 'exec-result') {
+      const pending = this.pendingExecs.get(event.id)
+      this.pendingExecs.delete(event.id)
+      if (pending) {
+        pending.cleanup()
+        if (event.result.retainedGroup) {
+          this.retainedExecs.set(event.id, {
+            onChildTerminated: pending.onChildTerminated,
+            onWorkerLost: pending.onWorkerLost,
+            workerLossEndsLifetime: pending.workerLossEndsLifetime
+          })
+        } else {
+          pending.onChildTerminated?.()
+        }
+        pending.resolve(event.result)
+      }
+      this.scheduleIdleIfEmpty()
+      return
+    }
+    if (event.type === 'exec-terminated') {
+      const retained = this.retainedExecs.get(event.id)
+      this.retainedExecs.delete(event.id)
+      retained?.onChildTerminated?.()
       this.scheduleIdleIfEmpty()
       return
     }
@@ -240,10 +397,28 @@ export class WorkerThreadChildProcessHost {
     this.workerError = null
     const abandoned = [...this.children.values()]
     this.children.clear()
+    const abandonedExecs = [...this.pendingExecs.values()]
+    this.pendingExecs.clear()
+    const abandonedRetained = [...this.retainedExecs.values()]
+    this.retainedExecs.clear()
     const abandonedOwners = [...this.providerOwners.values()]
     this.providerOwners.clear()
     this.liveProviderOwners.clear()
     this.host.destroy()
+    for (const exec of abandonedExecs) {
+      exec.cleanup()
+      exec.onWorkerLost?.()
+      if (exec.workerLossEndsLifetime) {
+        exec.onChildTerminated?.()
+      }
+      exec.reject(Object.assign(new Error(message), { code: WORKER_CHILD_ABANDONED_CODE }))
+    }
+    for (const retained of abandonedRetained) {
+      retained.onWorkerLost?.()
+      if (retained.workerLossEndsLifetime) {
+        retained.onChildTerminated?.()
+      }
+    }
     for (const owner of abandonedOwners) {
       owner.reject(Object.assign(new Error(message), { code: WORKER_CHILD_ABANDONED_CODE }))
     }
@@ -259,11 +434,25 @@ export class WorkerThreadChildProcessHost {
   }
 }
 
-function defaultWorkerFactory(): Worker {
+type ChildProcessWorkerSpawner = (
+  filename: string,
+  name: WorkerThreadRole
+) => WorkerRequestTransport
+
+let childProcessWorkerSpawner: ChildProcessWorkerSpawner | null = null
+
+export function setChildProcessWorkerSpawner(spawner: ChildProcessWorkerSpawner | null): void {
+  childProcessWorkerSpawner = spawner
+}
+
+function defaultWorkerFactory(): WorkerRequestTransport {
   const workerPath = resolveWorkerThreadEntryPath(
     currentWorkerEntryLayout(__dirname),
     WORKER_ENTRY_FILENAME
   )
+  if (childProcessWorkerSpawner) {
+    return childProcessWorkerSpawner(workerPath, 'orca-child-process-spawner')
+  }
   // A missing entry surfaces as the worker's own error before it answers, which retires the host (failedToStart).
   return spawnWorkerThread(workerPath, { name: 'orca-child-process-spawner' })
 }
@@ -273,10 +462,22 @@ const shared = (): WorkerThreadChildProcessHost =>
   (sharedHost ??= new WorkerThreadChildProcessHost(defaultWorkerFactory))
 const workerDisabled = (): boolean => process.env.ORCA_CHILD_PROCESS_WORKER_DISABLED === '1'
 
+export function syncChildProcessHostEnv(): void {
+  sharedHost?.syncEnv()
+}
+
 export function spawnProcessOnWorkerThread(spec: WorkerThreadChildSpec): WorkerThreadChildProcess {
   // The worker has its own module state, so only main knows WSL was proven absent.
   assertWslNotLatchedAbsent(spec.program)
   return shared().spawn(spec)
+}
+
+export function execProcessOnWorkerThread(
+  spec: WorkerThreadExecSpec,
+  hooks?: WorkerExecHooks
+): Promise<WorkerThreadExecResult> {
+  assertWslNotLatchedAbsent(spec.program)
+  return shared().exec(spec, hooks)
 }
 
 /** Resolves true once a spawn would reach a worker that loaded its entry; false means spawn locally. */

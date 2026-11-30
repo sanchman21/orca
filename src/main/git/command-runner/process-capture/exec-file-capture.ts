@@ -1,4 +1,5 @@
 import { execFile, type ChildProcess, type ExecFileOptions } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { recordSubprocessSpawn } from '../../../diagnostics/main-thread-churn-probe'
 import { endSubprocessStdin } from '../../../../shared/process-streams/subprocess-stdin-write'
 import { createPosixGroupTermination } from '@orca/process-host/posix-group-termination'
@@ -13,17 +14,22 @@ import type { GitAdmissionTier } from '../../../../shared/rpc-contract/source-co
 import {
   capturesOnWorker,
   observeCapturedStderr,
+  resolveCaptureEnv,
   spawnedExecFile,
   workerExecFile
 } from './worker-exec-file'
 import { emptyExecFileOutput, isExecFileResultObject } from './exec-file-result-shape'
 import {
+  execProcessOnWorkerThread,
   isAbandonedWorkerChildError,
   isWorkerChildStdinWriteError,
+  type WorkerChildEnvPreset,
   type WorkerThreadChildProcess
 } from '../../../worker-thread-child-process/worker-thread-child-process'
+import { toWorkerChildError } from '../../../worker-thread-child-process/worker-thread-child-stdin'
 
 export type ExecFileCaptureOptions = Omit<ExecFileOptions, 'timeout'> & {
+  envPreset?: WorkerChildEnvPreset
   timeout?: number
   stdin?: string
   terminationBarrier?: boolean | 'wait-for-posix-group'
@@ -64,6 +70,7 @@ export function execFileCapture(
     let settled = false
     let terminating = false
     let child: ChildProcess | WorkerThreadChildProcess | null = null
+    let enteredHostExec = false
     let groupTermination: ReturnType<typeof createPosixGroupTermination> | undefined
     const ownedPosixGroup = options.ownedPosixGroup === true && process.platform !== 'win32'
     let useWorker = false
@@ -165,6 +172,116 @@ export function execFileCapture(
         if (settled) {
           return
         }
+        // Buffered captures with no live stderr observer run end-to-end in the utility host in one RPC.
+        if (useWorker && !options.onStderr) {
+          if (options.canStart?.() === false) {
+            reportChildTerminated()
+            finish(createAbortError())
+            return
+          }
+          // The utility host enforces timeoutMs and options.signal directly; drop main's duplicate listeners.
+          cleanup()
+          const requestedEncoding =
+            options.encoding === null ? 'buffer' : (options.encoding ?? 'utf8')
+          const encoding =
+            requestedEncoding.toLowerCase() === 'utf-8'
+              ? 'utf8'
+              : (requestedEncoding as 'buffer' | BufferEncoding)
+          if (encoding !== 'buffer' && !Buffer.isEncoding(encoding)) {
+            throw new TypeError(`Unsupported output encoding: ${encoding}`)
+          }
+          const maxBuffer = options.maxBuffer ?? DEFAULT_GIT_MAX_BUFFER
+          const errorCommand =
+            process.platform !== 'darwin' ? [command, ...args].join(' ') : undefined
+          const remainingTimeoutMs =
+            deadline !== null ? Math.max(1, Math.ceil(deadline - performance.now())) : undefined
+          const spawnStartedAt = performance.now()
+          enteredHostExec = true
+          const result = await execProcessOnWorkerThread(
+            {
+              program: command,
+              args,
+              cwd: options.cwd instanceof URL ? fileURLToPath(options.cwd) : options.cwd,
+              ...(options.env !== undefined ? { env: options.env } : {}),
+              ...(options.env === undefined && options.envPreset
+                ? { envPreset: options.envPreset }
+                : {}),
+              ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+              encoding,
+              maxBuffer,
+              ...(remainingTimeoutMs !== undefined ? { timeoutMs: remainingTimeoutMs } : {}),
+              ...(ownedPosixGroup ? { ownedPosixGroup: true } : {})
+            },
+            {
+              signal: options.signal,
+              onChildTerminated: reportChildTerminated,
+              onWorkerLost: options.onWorkerLost,
+              workerLossEndsLifetime:
+                options.workerLossEndsLifetime === true || !options.onChildTerminated
+            }
+          )
+          recordSubprocessSpawn(command, args, performance.now() - spawnStartedAt)
+          const stdout: string | Buffer =
+            result.stdout instanceof Uint8Array
+              ? Buffer.from(result.stdout.buffer, result.stdout.byteOffset, result.stdout.byteLength)
+              : result.stdout
+          const stderr: string | Buffer =
+            result.stderr instanceof Uint8Array
+              ? Buffer.from(result.stderr.buffer, result.stderr.byteOffset, result.stderr.byteLength)
+              : result.stderr
+          if (result.error) {
+            finish(toWorkerChildError(result.error), stdout, stderr)
+            return
+          }
+          if (result.aborted || options.signal?.aborted) {
+            finish(createAbortError(), stdout, stderr)
+            return
+          }
+          if (result.timedOut) {
+            options.onDeadlineKill?.()
+            finish(
+              options.createTimeoutError?.() ?? new Error(`${command} timed out.`),
+              stdout,
+              stderr
+            )
+            return
+          }
+          if (result.outputTruncated) {
+            finish(
+              Object.assign(new Error(`${command} output exceeded maxBuffer`), {
+                code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+                killed: true
+              }),
+              stdout,
+              stderr
+            )
+            return
+          }
+          if (result.code === 0) {
+            finish(null, stdout, stderr)
+            return
+          }
+          const stderrText = typeof stderr === 'string' ? stderr : stderr.toString('utf8')
+          finish(
+            Object.assign(
+              new Error(
+                errorCommand
+                  ? `Command failed: ${errorCommand}\n${stderrText}`
+                  : stderrText.trim() || `${command} exited with ${result.code}`
+              ),
+              {
+                code: result.code,
+                signal: result.signal,
+                killed: result.signal !== null,
+                ...(errorCommand ? { cmd: errorCommand } : {})
+              }
+            ),
+            stdout,
+            stderr
+          )
+          return
+        }
+        const resolvedEnv = resolveCaptureEnv(options.env, options.envPreset)
         const spawnStartedAt = performance.now()
         // Why: our abort listener owns tree cleanup; Node's signal handler could kill wsl.exe before taskkill sees its children.
         const captureOptions = {
@@ -173,7 +290,7 @@ export function execFileCapture(
           windowsHide: true,
           encoding: options.encoding,
           maxBuffer: options.maxBuffer ?? DEFAULT_GIT_MAX_BUFFER,
-          env: options.env,
+          env: resolvedEnv,
           ...(ownedPosixGroup
             ? {
                 detached: true,
@@ -205,10 +322,10 @@ export function execFileCapture(
         }
         if (!useWorker && process.platform === 'darwin') {
           const program = resolveSelectedLocalCommand(command, {
-            env: options.env,
+            env: resolvedEnv,
             cwd: typeof options.cwd === 'string' ? options.cwd : undefined
           })
-          const selection = await nativeExecutableResolver.resolveAsync(program, options.env)
+          const selection = await nativeExecutableResolver.resolveAsync(program, resolvedEnv)
           if (deadline !== null && performance.now() >= deadline) {
             onDeadline()
           }
@@ -261,7 +378,9 @@ export function execFileCapture(
           }
         }
       } catch (error) {
-        reportChildTerminated()
+        if (!enteredHostExec) {
+          reportChildTerminated()
+        }
         finish(error instanceof Error ? error : new Error(String(error)))
         return
       }
@@ -315,7 +434,7 @@ export function execFileCapture(
       }
     }
     void launch().catch((error: unknown) => {
-      if (!child) {
+      if (!child && !enteredHostExec) {
         reportChildTerminated()
       }
       finish(error instanceof Error ? error : new Error(String(error)))
