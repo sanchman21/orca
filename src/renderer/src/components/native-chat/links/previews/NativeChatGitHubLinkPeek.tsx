@@ -30,18 +30,14 @@ import {
   readCachedRoutedGitHubLinkPreview,
   routedGitHubLinkPreviewKey
 } from './native-chat-github-link-preview'
+import { githubLinkBelongsToRepo, githubLinkOnRepoHost } from './native-chat-github-repo'
 import {
-  githubLinkBelongsToRepo,
-  githubLinkOnRepoHost,
-  type NativeChatGitHubRepo
-} from './native-chat-github-repo'
-import type { NativeChatLinkPeek as NativeChatLinkPeekValue } from './native-chat-link-peek-context'
+  NativeChatLinkPeekContext,
+  type NativeChatLinkPeek as NativeChatLinkPeekValue
+} from './native-chat-link-peek-context'
 import { useNativeChatHoverPreview } from './use-native-chat-hover-preview'
 import { LinkPeekRetryContext } from './link-peek-retry-context'
-import {
-  createGitHubPreviewRouteStore,
-  type GitHubPreviewRouteStore
-} from './native-chat-github-route-store'
+import { createGitHubPreviewRouteStore } from './native-chat-github-route-store'
 
 const subscribeNothing = (): (() => void) => () => {}
 const readNoRepo = (): null => null
@@ -96,24 +92,62 @@ export type GitHubPeekSource =
   | { kind: 'repo'; repo: Repo }
   | { kind: 'routed'; authorityKey: HostAuthorityKey }
 
-function peekLookup(
-  source: GitHubPeekSource,
-  link: GitHubIssueOrPRLink,
-  key: string,
-  route: GitHubPreviewRouteStore | null
-) {
-  return source.kind === 'repo'
-    ? {
-        key,
-        read: () => readCachedGitHubLinkPreview(source.repo, link),
-        load: () => loadGitHubLinkPreview(source.repo, link)
+type PeekLookup = {
+  key: string | null
+  read: () => GitHubWorkItem | null
+  load: () => Promise<GitHubWorkItem | null>
+}
+
+const NO_LOOKUP: PeekLookup = { key: null, read: () => null, load: () => Promise.resolve(null) }
+
+function useGitHubPeekLookup(
+  source: GitHubPeekSource | null,
+  link: GitHubIssueOrPRLink | null
+): PeekLookup {
+  // Select the catalog itself so unrelated store updates don't rescan it for a route.
+  const routeRepos = useAppStore((state) => (source?.kind === 'routed' ? state.repos : null))
+  const route = useMemo(
+    () =>
+      source?.kind === 'routed' && link
+        ? createGitHubPreviewRouteStore(routeRepos ?? [], source.authorityKey, link)
+        : undefined,
+    [source, link, routeRepos]
+  )
+  const routedRepo = useSyncExternalStore(
+    route?.subscribe ?? subscribeNothing,
+    route?.read ?? readNoRepo
+  )
+  return useMemo(() => {
+    if (!source || !link) {
+      return NO_LOOKUP
+    }
+    if (source.kind === 'repo') {
+      const { repo } = source
+      return {
+        key: githubLinkPreviewKey(repo, link),
+        read: () => readCachedGitHubLinkPreview(repo, link),
+        load: () => loadGitHubLinkPreview(repo, link)
       }
-    : {
-        key,
-        read: () =>
-          readCachedRoutedGitHubLinkPreview(source.authorityKey, link, route ?? undefined),
-        load: () => loadRoutedGitHubLinkPreview(source.authorityKey, link, route ?? undefined)
-      }
+    }
+    const { authorityKey } = source
+    return {
+      key: routedGitHubLinkPreviewKey(authorityKey, link, routedRepo),
+      read: () => readCachedRoutedGitHubLinkPreview(authorityKey, link, route),
+      load: () => loadRoutedGitHubLinkPreview(authorityKey, link, route)
+    }
+  }, [source, link, route, routedRepo])
+}
+
+/** Shares the hover card's lookup so a visible chip can show its state before hover. */
+export function useGitHubLinkPeekItem(href: string, enabled: boolean): GitHubWorkItem | null {
+  const peek = useContext(NativeChatLinkPeekContext)
+  const target = useMemo(
+    () => (enabled ? githubPeekTarget(peek, href) : null),
+    [enabled, peek, href]
+  )
+  const lookup = useGitHubPeekLookup(target?.source ?? null, target?.link ?? null)
+  const { state } = useNativeChatHoverPreview(lookup.key, lookup.read, lookup.load)
+  return target && state.status === 'ready' ? state.value : null
 }
 
 export function NativeChatGitHubPeekBody({
@@ -132,30 +166,11 @@ export function NativeChatGitHubPeekBody({
    *  Null shows just the name until then. Undefined for the chat repo's own links. */
   otherRepoFallback?: ReactNode
 }): ReactNode {
-  // Select the catalog itself so unrelated store updates don't rescan it for a route.
-  const routeRepos = useAppStore((state) => (source.kind === 'routed' ? state.repos : null))
-  const route = useMemo(
-    () =>
-      source.kind === 'routed'
-        ? createGitHubPreviewRouteStore(routeRepos ?? [], source.authorityKey, link)
-        : null,
-    [source, link, routeRepos]
-  )
-  const routedRepo = useSyncExternalStore(
-    route?.subscribe ?? subscribeNothing,
-    route?.read ?? readNoRepo
-  )
-  const key = useMemo(
-    () =>
-      source.kind === 'repo'
-        ? githubLinkPreviewKey(source.repo, link)
-        : routedGitHubLinkPreviewKey(source.authorityKey, link, routedRepo),
-    [source, link, routedRepo]
-  )
+  const lookup = useGitHubPeekLookup(source, link)
   return (
     <GitHubPeekContent
-      key={key}
-      lookup={peekLookup(source, link, key, route)}
+      key={lookup.key}
+      lookup={lookup}
       link={link}
       otherRepoFallback={otherRepoFallback}
       failedFallback={failedFallback}
@@ -169,7 +184,7 @@ function GitHubPeekContent({
   otherRepoFallback,
   failedFallback
 }: {
-  lookup: ReturnType<typeof peekLookup>
+  lookup: PeekLookup
   link: GitHubIssueOrPRLink
   otherRepoFallback?: ReactNode
   failedFallback?: ReactNode
@@ -288,24 +303,28 @@ function GitHubPeekContent({
 
 /** Whether `NativeChatLinkPeek` shows a GitHub card for `href` under this context: the same test it runs,
  *  for a caller that must drop its own tooltip when the card shows. */
-export function hasGitHubLinkPeek(
-  { githubRepo, githubRoutingAuthorityKey }: NativeChatLinkPeekValue,
-  href: string
-): boolean {
-  if (resolveGitHubPeekLink(githubRepo, href)) {
-    return true
-  }
-  return githubRoutingAuthorityKey !== null && parseGitHubIssueOrPRLink(href) !== null
+export function hasGitHubLinkPeek(peek: NativeChatLinkPeekValue, href: string): boolean {
+  return githubPeekTarget(peek, href) !== null
 }
 
-/** A PR or issue link on a host the chat's GitHub repo uses, and whether it is that repo's own; null
- *  when the link isn't one. */
-export function resolveGitHubPeekLink(
-  githubRepo: NativeChatGitHubRepo | null,
+/** Where a card for `href` asks: the chat's repo for links on its host, else a repo routed on the
+ *  chat's host; null when no card shows. */
+export function githubPeekTarget(
+  { githubRepo, githubRoutingAuthorityKey }: NativeChatLinkPeekValue,
   href: string
-): { link: GitHubIssueOrPRLink; ownRepo: boolean } | null {
-  const link = githubRepo ? parseGitHubIssueOrPRLink(href) : null
-  return githubRepo && link && githubLinkOnRepoHost(githubRepo, link.slug)
-    ? { link, ownRepo: githubLinkBelongsToRepo(githubRepo, link.slug) }
+): { source: GitHubPeekSource; link: GitHubIssueOrPRLink; ownRepo: boolean } | null {
+  const link = (githubRepo || githubRoutingAuthorityKey) && parseGitHubIssueOrPRLink(href)
+  if (!link) {
+    return null
+  }
+  if (githubRepo && githubLinkOnRepoHost(githubRepo, link.slug)) {
+    return {
+      source: { kind: 'repo', repo: githubRepo.repo },
+      link,
+      ownRepo: githubLinkBelongsToRepo(githubRepo, link.slug)
+    }
+  }
+  return githubRoutingAuthorityKey
+    ? { source: { kind: 'routed', authorityKey: githubRoutingAuthorityKey }, link, ownRepo: false }
     : null
 }
